@@ -433,6 +433,7 @@ one that fails validation, keeps the built-in heuristics, so a table changes
 only launch parameters and never the selected winners. The selection scratch
 is sized once for the widest entry of the shape. Set `VLLM_GR_TUNED_CONFIG_DIR` to a directory with the same
 `beam_topk/<file>` layout to try tables before the built-in ones.
+Generate tables with the [Beam Top-K tuner](../../benchmarks/kernels/README.md).
 
 ## CUDA Graphs and execution reuse
 

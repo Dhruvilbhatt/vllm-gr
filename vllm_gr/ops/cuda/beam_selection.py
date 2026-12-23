@@ -735,10 +735,14 @@ def _hierarchical_topk_out(
     scratch: BeamSelectionScratch,
     *,
     mask_invalid_indices: bool = False,
+    config: KernelConfig | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
-    config = _beam_topk_config(
-        cumulative_logprobs.device, batch_size, beam_width, candidate_width, selection_width
-    )
+    # ``config`` overrides the tuned lookup; the offline tuner passes each
+    # validated candidate through here so it times the production launch.
+    if config is None:
+        config = _beam_topk_config(
+            cumulative_logprobs.device, batch_size, beam_width, candidate_width, selection_width
+        )
     list_count, local_block = _beam_selection_tiling(
         beam_width, candidate_width, selection_width, config["LOCAL_TILE_SIZE"]
     )
