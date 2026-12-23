@@ -436,6 +436,7 @@ it, such as Prefill or a final ranking with fewer returned sequences, keeps the
 default when its tuned entry would need more scratch. Tables apply to NVIDIA
 CUDA devices only; ROCm keeps the defaults. Set `GR_TUNED_CONFIG_DIR` to a directory with the same
 `beam_topk/<file>` layout to try tables before the built-in ones.
+Generate tables with the [Beam Top-K tuner](../../benchmarks/kernels/README.md).
 
 ## CUDA Graphs and execution reuse
 

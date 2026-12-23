@@ -854,16 +854,22 @@ def _hierarchical_topk_out(
     scratch: BeamSelectionScratch,
     *,
     mask_invalid_indices: bool = False,
+    config: KernelConfig | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
-    scratch_slots = scratch.local_scores.shape[1] if scratch.local_scores.ndim == 2 else 0
-    launch = _select_beam_topk_launch(
-        cumulative_logprobs.device,
-        batch_size,
-        beam_width,
-        candidate_width,
-        selection_width,
-        scratch_slots,
-    )
+    # ``config`` overrides the tuned lookup; the offline tuner passes each
+    # validated candidate through here so it times the production launch.
+    if config is None:
+        scratch_slots = scratch.local_scores.shape[1] if scratch.local_scores.ndim == 2 else 0
+        launch = _select_beam_topk_launch(
+            cumulative_logprobs.device,
+            batch_size,
+            beam_width,
+            candidate_width,
+            selection_width,
+            scratch_slots,
+        )
+    else:
+        launch = _beam_topk_launch(config, beam_width, candidate_width, selection_width)
     config = launch.config
     list_count = launch.list_count
     scratch_stride = _validate_scratch(
