@@ -6,6 +6,7 @@ The default config must reproduce the untuned launch, and any valid tuned
 config must return bit-identical winners from scratch sized for every entry.
 """
 
+import dataclasses
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -26,7 +27,10 @@ pytestmark = [
 
 
 @pytest.fixture(autouse=True)  # type: ignore[misc]
-def _fresh_cache(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _fresh_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    # Hide the built-in tables so results do not depend on the test device.
+    builtin = dataclasses.replace(bs.BEAM_TOPK, table_dir=tmp_path / "builtin")
+    monkeypatch.setattr(bs, "BEAM_TOPK", builtin)
     monkeypatch.delenv(TUNED_CONFIG_DIR_ENV, raising=False)
     _clear_cache()
     yield
