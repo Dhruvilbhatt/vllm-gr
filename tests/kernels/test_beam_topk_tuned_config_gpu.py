@@ -20,6 +20,7 @@ from vllm_gr.ops.tuning.kernel_config import _clear_cache
 
 pytestmark = [
     pytest.mark.gpu_test,
+    pytest.mark.l2,
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable"),
 ]
 
@@ -42,7 +43,6 @@ def _write_table(root: Path, shape: dict[str, int | str], entries: dict[str, obj
     path.write_text(json.dumps({"spec_version": 1, **entries}), encoding="utf-8")
 
 
-@pytest.mark.l1  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("widths", "expected"),
     [
@@ -61,7 +61,6 @@ def test_default_config_matches_untuned_heuristics(
     assert tuple(config[name] for name in bs.BEAM_TOPK.params) == expected
 
 
-@pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.parametrize("batch_size", [1, 3])  # type: ignore[misc]
 def test_tuned_config_is_bit_exact_with_scratch_for_every_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch_size: int
@@ -113,7 +112,6 @@ def test_tuned_config_is_bit_exact_with_scratch_for_every_entry(
     assert torch.equal(got_scores, want_scores)
 
 
-@pytest.mark.l1  # type: ignore[misc]
 def test_out_of_range_tuned_config_is_ignored(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
