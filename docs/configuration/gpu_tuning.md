@@ -431,7 +431,10 @@ device name is the CUDA device name with spaces replaced by underscores. A
 kernel batch without its own entry uses the nearest one. A missing table, or
 one that fails validation, keeps the built-in heuristics, so a table changes
 only launch parameters and never the selected winners. The selection scratch
-is sized once for the widest entry of the shape. Set `VLLM_GR_TUNED_CONFIG_DIR` to a directory with the same
+is sized once for the widest entry of the shape. A narrower launch that reuses
+it, such as Prefill or a final ranking with fewer returned sequences, keeps the
+default when its tuned entry would need more scratch. Tables apply to NVIDIA
+CUDA devices only; ROCm keeps the defaults. Set `VLLM_GR_TUNED_CONFIG_DIR` to a directory with the same
 `beam_topk/<file>` layout to try tables before the built-in ones.
 
 ## CUDA Graphs and execution reuse

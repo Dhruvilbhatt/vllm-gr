@@ -11,13 +11,20 @@ import triton
 import triton.language as tl
 
 from vllm_gr.config.models import MAX_BEAM_WIDTH, MAX_CANDIDATE_WIDTH
-from vllm_gr.ops.cuda.kernel_tuning import TUNED_CONFIG_DIR, cuda_device_name
+from vllm_gr.logger import init_logger
+from vllm_gr.ops.cuda.kernel_tuning import (
+    TUNED_CONFIG_DIR,
+    cuda_device_name,
+    tuned_configs_enabled,
+)
 from vllm_gr.ops.cuda.topk_sort_key import unpack_score
 from vllm_gr.ops.tuning import TunableKernel, get_kernel_config, load_kernel_configs
 from vllm_gr.ops.tuning.kernel_config import KernelConfig, Shape
 
 # Triton JIT functions intentionally use its untyped DSL values.
 # mypy: disable-error-code="misc,no-untyped-def"
+
+logger = init_logger(__name__)
 
 
 LOCAL_TILE_SIZE = 256
@@ -482,6 +489,8 @@ def _beam_selection_tiling(
 # Widest local list or merge a tuned config may request.
 _MAX_TUNED_BLOCK = 4096
 _TUNED_NUM_WARPS = (1, 2, 4, 8, 16, 32)
+# CUDA limit on grid dimension Y, which carries the local and merge list count.
+_MAX_GRID_Y = 65535
 
 
 def _shape_widths(shape: Shape) -> tuple[int, int, int]:
@@ -523,10 +532,14 @@ def _validate_beam_topk_config(config: KernelConfig, shape: Shape) -> None:
             raise ValueError(f"{name} must be one of {_TUNED_NUM_WARPS}")
     if config["fan_in"] < 2:
         raise ValueError("fan_in must be at least 2")
-    _, local_block = _beam_selection_tiling(beam_width, candidate_width, selection_width, tile_size)
+    list_count, local_block = _beam_selection_tiling(
+        beam_width, candidate_width, selection_width, tile_size
+    )
     merge_block = triton.next_power_of_2(config["fan_in"] * selection_width)
     if max(local_block, merge_block) > _MAX_TUNED_BLOCK:
         raise ValueError(f"local and merge blocks must not exceed {_MAX_TUNED_BLOCK}")
+    if list_count > _MAX_GRID_Y:
+        raise ValueError(f"{list_count} local lists exceed the CUDA grid limit of {_MAX_GRID_Y}")
 
 
 BEAM_TOPK = TunableKernel(
@@ -545,16 +558,42 @@ def _beam_topk_config(
     beam_width: int,
     candidate_width: int,
     selection_width: int,
+    scratch_slots: int | None = None,
 ) -> KernelConfig:
+    """Return the launch config, keeping the default when a tuned one needs
+    more than ``scratch_slots``.
+
+    Scratch is sized for the shape it was allocated for, and some launches use
+    a narrower one (Prefill selects from one compact parent, and the final
+    ranking can return fewer sequences than the Beam width). Such a shape's
+    tuned tile can need more lists than the scratch holds; its default fits.
+    """
+
     shape: dict[str, int | str] = {
         "W": beam_width,
         "K": candidate_width,
         "S": selection_width,
         "dtype": "fp32",
     }
-    if device.type != "cuda":
+    if not tuned_configs_enabled(device):
         return BEAM_TOPK.default(shape)
-    return get_kernel_config(BEAM_TOPK, cuda_device_name(device), kernel_batch, **shape)
+    config = get_kernel_config(BEAM_TOPK, cuda_device_name(device), kernel_batch, **shape)
+    if scratch_slots is not None:
+        list_count, _ = _beam_selection_tiling(
+            beam_width, candidate_width, selection_width, config["LOCAL_TILE_SIZE"]
+        )
+        if list_count * selection_width > scratch_slots:
+            logger.info_once(
+                "Tuned beam_topk config for W=%d K=%d S=%d needs %d scratch slots, "
+                "%d allocated; using the default config.",
+                beam_width,
+                candidate_width,
+                selection_width,
+                list_count * selection_width,
+                scratch_slots,
+            )
+            return BEAM_TOPK.default(shape)
+    return config
 
 
 def beam_selection_scratch_slots(
@@ -581,7 +620,7 @@ def beam_selection_scratch_slots(
     if min(beam_width, candidate_width, selection_width) <= 0:
         raise ValueError("beam, candidate, and selection widths must be positive")
     tile_sizes = {LOCAL_TILE_SIZE}
-    if device is not None and device.type == "cuda":
+    if device is not None and tuned_configs_enabled(device):
         tuned = load_kernel_configs(
             BEAM_TOPK,
             cuda_device_name(device),
@@ -745,8 +784,14 @@ def _hierarchical_topk_out(
     *,
     mask_invalid_indices: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
+    scratch_slots = scratch.local_scores.shape[1] if scratch.local_scores.ndim == 2 else 0
     config = _beam_topk_config(
-        cumulative_logprobs.device, batch_size, beam_width, candidate_width, selection_width
+        cumulative_logprobs.device,
+        batch_size,
+        beam_width,
+        candidate_width,
+        selection_width,
+        scratch_slots,
     )
     list_count, local_block = _beam_selection_tiling(
         beam_width, candidate_width, selection_width, config["LOCAL_TILE_SIZE"]

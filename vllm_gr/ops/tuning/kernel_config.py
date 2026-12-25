@@ -69,6 +69,16 @@ def _table_paths(kernel: TunableKernel, filename: str) -> list[Path]:
     return [root / kernel.name / filename for root in (*roots, kernel.table_dir)]
 
 
+def _is_table(path: Path) -> bool:
+    # ``Path.is_file`` raises for errors such as EACCES before Python 3.14; an
+    # unreadable root is skipped like a missing one so later roots still apply.
+    try:
+        return path.is_file()
+    except OSError as exc:
+        logger.warning("Skipping inaccessible tuned config path %s: %s", path, exc)
+        return False
+
+
 def _parse_table(kernel: TunableKernel, shape: Shape, data: object) -> dict[int, KernelConfig]:
     if not isinstance(data, dict):
         raise TypeError("table must be a JSON object")
@@ -100,7 +110,7 @@ def _load_table(
 ) -> Mapping[int, KernelConfig]:
     shape = dict(shape_items)
     filename = config_filename(shape, device_name)
-    path = next((path for path in _table_paths(kernel, filename) if path.is_file()), None)
+    path = next((path for path in _table_paths(kernel, filename) if _is_table(path)), None)
     if path is None:
         logger.debug("No tuned %s config %s; using defaults.", kernel.name, filename)
         return MappingProxyType({})

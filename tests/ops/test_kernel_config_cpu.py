@@ -104,6 +104,26 @@ def test_environment_directory_takes_precedence(
     assert get_kernel_config(_kernel(builtin), DEVICE, 1, **SHAPE)["BLOCK"] == 512
 
 
+@pytest.mark.parametrize("with_builtin", [True, False])  # type: ignore[misc]
+def test_inaccessible_environment_directory_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_builtin: bool
+) -> None:
+    builtin, override = tmp_path / "builtin", tmp_path / "override"
+    if with_builtin:
+        _write(builtin, _table(**{"1": {"BLOCK": 128, "num_warps": 2}}))
+    monkeypatch.setenv(TUNED_CONFIG_DIR_ENV, str(override))
+    is_file = Path.is_file
+
+    def denied(path: Path) -> bool:
+        if path.is_relative_to(override):
+            raise PermissionError(13, "Permission denied", str(path))
+        return is_file(path)
+
+    monkeypatch.setattr(Path, "is_file", denied)
+    expected = 128 if with_builtin else 64
+    assert get_kernel_config(_kernel(builtin), DEVICE, 1, **SHAPE)["BLOCK"] == expected
+
+
 def test_other_device_or_shape_does_not_match(tmp_path: Path) -> None:
     _write(tmp_path, _table(**{"1": {"BLOCK": 512, "num_warps": 2}}))
     kernel = _kernel(tmp_path)

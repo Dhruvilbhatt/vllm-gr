@@ -77,7 +77,8 @@ def test_tuned_config_is_bit_exact_with_scratch_for_every_entry(
     cumulative = torch.randn((rows,), generator=generator).to(device)
     logprobs = torch.randn((rows, candidate_width), generator=generator).to(device)
     valid = (torch.rand((rows, candidate_width), generator=generator) > 0.1).to(device)
-    # Duplicate scores so the flat-index tie-break is exercised across lists.
+    # Duplicate adjacent scores so the flat-index tie-break is exercised within
+    # a list; test_ties_across_lists_break_by_flat_index covers the merge.
     logprobs[:, 1::2] = logprobs[:, ::2]
 
     def select() -> tuple[torch.Tensor, torch.Tensor]:
@@ -114,6 +115,38 @@ def test_tuned_config_is_bit_exact_with_scratch_for_every_entry(
     got_scores, got_flat = select()
     assert torch.equal(got_flat, want_flat)
     assert torch.equal(got_scores, want_scores)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "entry",
+    [
+        None,
+        # 64 one-beam lists merged 16-way, then 4-way.
+        {"LOCAL_TILE_SIZE": 64, "local_num_warps": 2, "fan_in": 16, "merge_num_warps": 8},
+        # 32 two-beam lists merged pairwise over five levels.
+        {"LOCAL_TILE_SIZE": 128, "local_num_warps": 4, "fan_in": 2, "merge_num_warps": 4},
+    ],
+)
+def test_ties_across_lists_break_by_flat_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: dict[str, int] | None
+) -> None:
+    widths = (64, 64, 64)
+    device = torch.device("cuda")
+    if entry is not None:
+        _write_table(tmp_path, _shape(*widths), {"1": entry})
+        monkeypatch.setenv(TUNED_CONFIG_DIR_ENV, str(tmp_path))
+        _clear_cache()
+        assert dict(bs._beam_topk_config(device, 1, *widths)) == entry
+    # Every candidate scores zero, so every list ties with every other.
+    cumulative = torch.zeros((64,), device=device)
+    logprobs = torch.zeros((64, 64), device=device)
+    valid = torch.ones((64, 64), dtype=torch.bool, device=device)
+    scratch = bs.allocate_beam_selection_scratch(1, *widths, device)
+    scores, flat, _ = bs._hierarchical_topk_out(
+        cumulative, logprobs, valid, 1, *widths, scratch, mask_invalid_indices=True
+    )
+    assert torch.equal(flat[0, :64].cpu(), torch.arange(64, dtype=torch.int32))
+    assert torch.equal(scores[0, :64].cpu(), torch.zeros(64))
 
 
 def test_out_of_range_tuned_config_is_ignored(
