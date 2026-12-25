@@ -57,3 +57,19 @@ def test_tuner_writes_tables_the_runtime_accepts(
     assert sorted(loaded) == [1, 2]
     for name in ("summary.md", "candidates.csv", "env.json"):
         assert (tmp_path / name).stat().st_size > 0
+
+
+def test_tuner_accepts_a_bootstrap_selection_wider_than_the_candidates(tmp_path: Path) -> None:
+    # W=1, K=4, S=8: the kernel pads four slots that the reference must match.
+    tuner.main(
+        [
+            "--shapes=1x4x8",
+            "--mode=per-request",
+            "--quick",
+            "--trials=1",
+            "--calls=20",
+            "--confirm-rounds=1",
+            f"--out={tmp_path}",
+        ]
+    )
+    assert list((tmp_path / "tuned_configs" / "beam_topk").glob("W=1,K=4,S=8,*.json"))

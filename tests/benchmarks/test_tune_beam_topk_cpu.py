@@ -67,6 +67,17 @@ def test_reference_orders_by_score_then_index_and_reports_masked_lanes() -> None
     assert scores[0, :4].tolist() == [0.0, -1.0, -1.0, -3.0]
 
 
+def test_reference_pads_a_selection_wider_than_the_candidates() -> None:
+    # Step-0 bootstrap: W=1 parent with K=4 candidates selects S=8 slots.
+    cumulative = torch.zeros((1, 1))
+    logprobs = torch.tensor([[-1.0, -0.5, -2.0, -0.25]])
+    mask = torch.ones((1, 4), dtype=torch.bool)
+    scores, indices = tuner.torch_reference((cumulative, logprobs, mask), 1, 1, 4, 8)
+    assert scores.shape == indices.shape == (1, 8)
+    assert indices.tolist() == [[3, 1, 0, 2, -1, -1, -1, -1]]
+    assert scores.tolist() == [[-0.25, -0.5, -1.0, -2.0] + [float("-inf")] * 4]
+
+
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("text", "expected"), [("64x32", [(64, 32, 64)]), ("8x4x2,16x16", [(8, 4, 2), (16, 16, 16)])]
 )

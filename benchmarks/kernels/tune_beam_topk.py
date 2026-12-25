@@ -50,7 +50,7 @@ from typing import Any
 import torch
 
 from vllm_gr.ops.cuda import beam_selection as bs
-from vllm_gr.ops.cuda.kernel_tuning import cuda_device_name
+from vllm_gr.ops.cuda.kernel_tuning import cuda_device_name, tuned_configs_enabled
 from vllm_gr.ops.tuning import config_filename
 
 # (W, K, S): beam width, candidates per beam, selection width (S = W in Decode).
@@ -201,7 +201,11 @@ def request_slices(inputs: Inputs, b: int, w: int) -> list[Inputs]:
 
 
 def torch_reference(inputs: Inputs, b: int, w: int, k: int, s: int) -> Result:
-    """Score descending, then flat index ascending; masked lanes report index -1."""
+    """Score descending, then flat index ascending; masked lanes report index -1.
+
+    Like the kernel, a selection wider than the ``W * K`` candidates (a step-0
+    bootstrap) pads its tail with ``-inf`` scores and index -1.
+    """
 
     cumulative, logprobs, mask = inputs
     score = cumulative + logprobs
@@ -215,7 +219,13 @@ def torch_reference(inputs: Inputs, b: int, w: int, k: int, s: int) -> Result:
     by_score = torch.sort(score.gather(1, by_key), dim=1, descending=True, stable=True)
     order = by_key.gather(1, by_score.indices)[:, :s]
     indices = key.gather(1, order)
-    return by_score.values[:, :s], torch.where(indices == _INVALID_KEY, -1, indices).int()
+    indices = torch.where(indices == _INVALID_KEY, -1, indices).int()
+    scores = by_score.values[:, :s]
+    pad = s - scores.shape[1]
+    return (
+        torch.nn.functional.pad(scores, (0, pad), value=float("-inf")),
+        torch.nn.functional.pad(indices, (0, pad), value=-1),
+    )
 
 
 def same(a: Result, b: Result) -> bool:
@@ -519,6 +529,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         sys.exit("No CUDA device. Use TRITON_INTERPRET=1 ... --self-test for a CPU check.")
     if torch.cuda.is_available():
         device = torch.device("cuda", torch.accelerator.current_device_index())
+        if not tuned_configs_enabled(device):
+            sys.exit("Tuned Beam Top-K tables apply to NVIDIA CUDA devices only.")
         device_name = cuda_device_name(device)
     else:
         device, device_name = torch.device("cpu"), "CPU"
