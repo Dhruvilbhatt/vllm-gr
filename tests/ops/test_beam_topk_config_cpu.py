@@ -80,6 +80,17 @@ def test_tuned_config_that_overflows_reused_scratch_keeps_default(
     assert list_count * launched[2] <= slots
 
 
+def test_scratch_sized_without_a_device_keeps_default(tmp_path: Path) -> None:
+    # Callers may size scratch through the three-argument API, which ignores tables.
+    widths = (64, 64, 64)
+    _tune(tmp_path, widths, 64)
+    legacy = bs.beam_selection_scratch_slots(*widths)
+    config = bs._beam_topk_config(DEVICE, 1, *widths, legacy)
+    assert dict(config) == bs._default_beam_topk_config(_shape(widths))
+    tuned_slots = bs.beam_selection_scratch_slots(*widths, DEVICE)
+    assert bs._beam_topk_config(DEVICE, 1, *widths, tuned_slots)["LOCAL_TILE_SIZE"] == 64
+
+
 def test_tuned_config_that_fits_reused_scratch_is_kept(tmp_path: Path) -> None:
     _tune(tmp_path, (1, 64, 8), 64)
     slots = bs.beam_selection_scratch_slots(8, 64, 8, DEVICE)

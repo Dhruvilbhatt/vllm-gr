@@ -79,18 +79,28 @@ def _is_table(path: Path) -> bool:
         return False
 
 
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    # ``json`` keeps the last of repeated keys, so file order would pick the entry.
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("table repeats a key")
+    return data
+
+
 def _parse_table(kernel: TunableKernel, shape: Shape, data: object) -> dict[int, KernelConfig]:
     if not isinstance(data, dict):
         raise TypeError("table must be a JSON object")
-    if data.get("spec_version") != kernel.spec_version:
-        raise ValueError(
-            f"spec_version {data.get('spec_version')!r} does not match {kernel.spec_version}"
-        )
+    # ``type`` check: JSON ``true`` and ``1.0`` compare equal to version 1.
+    version = data.get("spec_version")
+    if type(version) is not int or version != kernel.spec_version:
+        raise ValueError(f"spec_version {version!r} does not match {kernel.spec_version}")
     table: dict[int, KernelConfig] = {}
     for key, entry in data.items():
         if not (key.isascii() and key.isdigit()):
             continue
         kernel_batch = int(key)
+        if kernel_batch in table:
+            raise ValueError(f"kernel batch {key!r} repeats batch {kernel_batch}")
         if kernel_batch < 1:
             raise ValueError(f"kernel batch {key!r} must be positive")
         if not isinstance(entry, dict) or set(entry) != set(kernel.params):
@@ -115,7 +125,8 @@ def _load_table(
         logger.debug("No tuned %s config %s; using defaults.", kernel.name, filename)
         return MappingProxyType({})
     try:
-        table = _parse_table(kernel, shape, json.loads(path.read_text(encoding="utf-8")))
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+        table = _parse_table(kernel, shape, data)
     except (OSError, TypeError, ValueError) as exc:
         logger.warning("Ignoring tuned %s config %s: %s", kernel.name, path, exc)
         return MappingProxyType({})

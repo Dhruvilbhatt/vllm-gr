@@ -162,3 +162,56 @@ def test_out_of_range_tuned_config_is_ignored(
     monkeypatch.setenv(TUNED_CONFIG_DIR_ENV, str(tmp_path))
     _clear_cache()
     assert dict(bs._beam_topk_config(torch.device("cuda"), 1, *widths)) == default
+
+
+def test_caller_scratch_sized_without_a_device_survives_a_tuned_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Caller-owned buffers sized through the original three-argument API.
+    width, device = 64, torch.device("cuda")
+    generator = torch.Generator().manual_seed(1304)
+    cumulative = torch.randn((width, 1), generator=generator).to(device)
+    tokens = torch.randint(0, 1000, (width, width), generator=generator, dtype=torch.int32)
+    tokens = tokens.to(device)
+    logprobs = torch.randn((width, width), generator=generator).to(device)
+    sequence = torch.zeros((1, width, 4), dtype=torch.int32, device=device)
+    slots = bs.beam_selection_scratch_slots(width, width, width)
+    inputs = (cumulative, tokens, logprobs, sequence)
+
+    def decode() -> tuple[torch.Tensor, ...]:
+        outputs = bs.beam_search_group_cuda(*inputs, current_step=1, top_k=width)
+        out = tuple(torch.full_like(value, 7) for value in outputs)
+        scratch = [
+            torch.empty((1, slots), dtype=dtype, device=device)
+            for dtype in (torch.float32, torch.int32, torch.float32, torch.int32)
+        ]
+        bs.beam_search_group_cuda_out(
+            *inputs,
+            current_step=1,
+            top_k=width,
+            out_token_ids=out[0],
+            out_parent_indices=out[1],
+            out_scores=out[2],
+            out_parent_count_prefix=out[3],
+            out_sequence=out[4],
+            local_scores=scratch[0],
+            local_flat_indices=scratch[1],
+            merge_scores=scratch[2],
+            merge_flat_indices=scratch[3],
+        )
+        for got, want in zip(out[:4], outputs[:4]):
+            assert torch.equal(got, want)
+        return out
+
+    untuned = decode()
+    _write_table(
+        tmp_path,
+        _shape(width, width, width),
+        {"1": {"LOCAL_TILE_SIZE": 64, "local_num_warps": 2, "fan_in": 16, "merge_num_warps": 8}},
+    )
+    monkeypatch.setenv(TUNED_CONFIG_DIR_ENV, str(tmp_path))
+    _clear_cache()
+    assert bs._beam_topk_config(device, 1, width, width, width)["LOCAL_TILE_SIZE"] == 64
+    assert bs.beam_selection_scratch_slots(width, width, width, device) > slots
+    for got, want in zip(decode(), untuned):
+        assert torch.equal(got, want)

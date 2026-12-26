@@ -144,6 +144,12 @@ def test_other_device_or_shape_does_not_match(tmp_path: Path) -> None:
         _table(**{"1": {"BLOCK": 512, "num_warps": True}}),
         _table(**{"1": {"BLOCK": 512.0, "num_warps": 2}}),
         _table(**{"1": {"BLOCK": 512, "num_warps": 2}, "2": {"BLOCK": 32, "num_warps": 2}}),
+        # Ambiguous versions and batch keys: the result must not depend on key order.
+        {"spec_version": True, "1": {"BLOCK": 512, "num_warps": 2}},
+        {"spec_version": 1.0, "1": {"BLOCK": 512, "num_warps": 2}},
+        _table(**{"1": {"BLOCK": 512, "num_warps": 2}, "01": {"BLOCK": 128, "num_warps": 2}}),
+        '{"spec_version": 1, "1": {"BLOCK": 512, "num_warps": 2}, '
+        '"1": {"BLOCK": 128, "num_warps": 2}}',
     ],
 )
 def test_invalid_table_falls_back_to_default(tmp_path: Path, data: Any) -> None:
