@@ -3,6 +3,7 @@
 """Tuned kernel config lookup: file naming, nearest batch, fallback and validation."""
 
 import json
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -168,3 +169,19 @@ def test_returned_configs_are_read_only(tmp_path: Path) -> None:
     ):
         with pytest.raises(TypeError):
             config["BLOCK"] = 1  # type: ignore[index]
+
+
+def test_environment_directory_passes_strict_vllm_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # vLLM rejects unregistered VLLM_* names under --fail-on-environ-validation.
+    from vllm.platforms.interface import Platform
+
+    for name in [name for name in os.environ if name.startswith("VLLM_")]:
+        monkeypatch.delenv(name)
+    builtin, override = tmp_path / "builtin", tmp_path / "override"
+    _write(builtin, _table(**{"1": {"BLOCK": 64, "num_warps": 2}}))
+    _write(override, _table(**{"1": {"BLOCK": 512, "num_warps": 16}}))
+    monkeypatch.setenv(TUNED_CONFIG_DIR_ENV, str(override))
+    Platform.validate_environ(hard_fail=True)
+    assert get_kernel_config(_kernel(builtin), DEVICE, 1, **SHAPE)["BLOCK"] == 512

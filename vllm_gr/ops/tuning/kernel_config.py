@@ -15,8 +15,10 @@ without its own entry uses the nearest tuned batch. A missing file, or a file
 that fails validation, falls back to the default config, so tables can only
 change launch parameters, never results or availability.
 
-``VLLM_GR_TUNED_CONFIG_DIR`` names an extra table root with the same
-``<kernel>/<file>`` layout, searched before the built-in tables.
+``GR_TUNED_CONFIG_DIR`` names an extra table root with the same
+``<kernel>/<file>`` layout, searched before the built-in tables. It stays
+outside the ``VLLM_`` namespace, which vLLM's environment validation rejects
+for unregistered names.
 """
 
 from __future__ import annotations
@@ -28,12 +30,15 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
+from typing import TypeVar
 
 from vllm_gr.logger import init_logger
 
 logger = init_logger(__name__)
 
-TUNED_CONFIG_DIR_ENV = "VLLM_GR_TUNED_CONFIG_DIR"
+_T = TypeVar("_T")
+
+TUNED_CONFIG_DIR_ENV = "GR_TUNED_CONFIG_DIR"
 
 Shape = Mapping[str, int | str]
 KernelConfig = Mapping[str, int]
@@ -172,8 +177,25 @@ def get_kernel_config(
     return _resolve(kernel, device_name, kernel_batch, tuple(shape.items()))
 
 
+_DERIVED_CACHES: list[Callable[[], None]] = []
+
+
+def config_cache(fn: Callable[..., _T]) -> Callable[..., _T]:
+    """Memoize ``fn``, which derives values from tuned configs.
+
+    A kernel can cache its resolved launch (config plus derived grid sizes) so
+    a hot call is one dictionary lookup; the cache is cleared with the tables.
+    """
+
+    cached = functools.cache(fn)
+    _DERIVED_CACHES.append(cached.cache_clear)
+    return cached
+
+
 def _clear_cache() -> None:
     """Forget loaded tables, for tests that change files or the environment."""
 
     _load_table.cache_clear()
     _resolve.cache_clear()
+    for clear in _DERIVED_CACHES:
+        clear()

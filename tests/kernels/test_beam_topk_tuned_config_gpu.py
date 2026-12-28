@@ -26,6 +26,12 @@ pytestmark = [
 ]
 
 
+# Tuned tables apply to NVIDIA only; ROCm also reports CUDA but keeps defaults.
+requires_tuned_tables = pytest.mark.skipif(
+    torch.version.hip is not None, reason="tuned tables are not applied on ROCm"
+)
+
+
 @pytest.fixture(autouse=True)  # type: ignore[misc]
 def _fresh_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     # Hide the built-in tables so results do not depend on the test device.
@@ -65,6 +71,7 @@ def test_default_config_matches_untuned_heuristics(
     assert tuple(config[name] for name in bs.BEAM_TOPK.params) == expected
 
 
+@requires_tuned_tables  # type: ignore[misc]
 @pytest.mark.parametrize("batch_size", [1, 3])  # type: ignore[misc]
 def test_tuned_config_is_bit_exact_with_scratch_for_every_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch_size: int
@@ -122,9 +129,15 @@ def test_tuned_config_is_bit_exact_with_scratch_for_every_entry(
     [
         None,
         # 64 one-beam lists merged 16-way, then 4-way.
-        {"LOCAL_TILE_SIZE": 64, "local_num_warps": 2, "fan_in": 16, "merge_num_warps": 8},
+        pytest.param(
+            {"LOCAL_TILE_SIZE": 64, "local_num_warps": 2, "fan_in": 16, "merge_num_warps": 8},
+            marks=requires_tuned_tables,
+        ),
         # 32 two-beam lists merged pairwise over five levels.
-        {"LOCAL_TILE_SIZE": 128, "local_num_warps": 4, "fan_in": 2, "merge_num_warps": 4},
+        pytest.param(
+            {"LOCAL_TILE_SIZE": 128, "local_num_warps": 4, "fan_in": 2, "merge_num_warps": 4},
+            marks=requires_tuned_tables,
+        ),
     ],
 )
 def test_ties_across_lists_break_by_flat_index(
@@ -164,6 +177,7 @@ def test_out_of_range_tuned_config_is_ignored(
     assert dict(bs._beam_topk_config(torch.device("cuda"), 1, *widths)) == default
 
 
+@requires_tuned_tables  # type: ignore[misc]
 def test_caller_scratch_sized_without_a_device_survives_a_tuned_table(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

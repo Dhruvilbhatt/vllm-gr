@@ -18,7 +18,12 @@ from vllm_gr.ops.cuda.kernel_tuning import (
     tuned_configs_enabled,
 )
 from vllm_gr.ops.cuda.topk_sort_key import unpack_score
-from vllm_gr.ops.tuning import TunableKernel, get_kernel_config, load_kernel_configs
+from vllm_gr.ops.tuning import (
+    TunableKernel,
+    config_cache,
+    get_kernel_config,
+    load_kernel_configs,
+)
 from vllm_gr.ops.tuning.kernel_config import KernelConfig, Shape
 
 # Triton JIT functions intentionally use its untyped DSL values.
@@ -552,21 +557,49 @@ BEAM_TOPK = TunableKernel(
 )
 
 
-def _beam_topk_config(
+@dataclass(frozen=True, slots=True)
+class _BeamTopKLaunch:
+    """A resolved launch config with the grid and block sizes it implies."""
+
+    config: KernelConfig
+    list_count: int
+    local_block: int
+    select_block: int
+    merge_block: int
+    required_slots: int
+
+
+def _beam_topk_launch(
+    config: KernelConfig, beam_width: int, candidate_width: int, selection_width: int
+) -> _BeamTopKLaunch:
+    list_count, local_block = _beam_selection_tiling(
+        beam_width, candidate_width, selection_width, config["LOCAL_TILE_SIZE"]
+    )
+    select_block = triton.next_power_of_2(selection_width)
+    return _BeamTopKLaunch(
+        config=config,
+        list_count=list_count,
+        local_block=local_block,
+        # When a list is wider than the selection, keep only the winners
+        # (bitonic Top-K) instead of sorting every lane.  0 keeps the plain
+        # sort for the square W == K case.
+        select_block=select_block if select_block < local_block else 0,
+        merge_block=triton.next_power_of_2(config["fan_in"] * selection_width),
+        required_slots=list_count * selection_width,
+    )
+
+
+@config_cache
+def _beam_topk_launches(
     device: torch.device,
     kernel_batch: int,
     beam_width: int,
     candidate_width: int,
     selection_width: int,
-    scratch_slots: int | None = None,
-) -> KernelConfig:
-    """Return the launch config, keeping the default when a tuned one needs
-    more than ``scratch_slots``.
+) -> tuple[_BeamTopKLaunch, _BeamTopKLaunch]:
+    """Return the ``(tuned, default)`` launches; equal when nothing is tuned.
 
-    Scratch is sized for the shape it was allocated for, and some launches use
-    a narrower one (Prefill selects from one compact parent, and the final
-    ranking can return fewer sequences than the Beam width). Such a shape's
-    tuned tile can need more lists than the scratch holds; its default fits.
+    Cached per call shape, so a hot Decode call does one dictionary lookup.
     """
 
     shape: dict[str, int | str] = {
@@ -575,25 +608,63 @@ def _beam_topk_config(
         "S": selection_width,
         "dtype": "fp32",
     }
+    widths = (beam_width, candidate_width, selection_width)
+    default = _beam_topk_launch(BEAM_TOPK.default(shape), *widths)
     if not tuned_configs_enabled(device):
-        return BEAM_TOPK.default(shape)
+        return default, default
     config = get_kernel_config(BEAM_TOPK, cuda_device_name(device), kernel_batch, **shape)
-    if scratch_slots is not None:
-        list_count, _ = _beam_selection_tiling(
-            beam_width, candidate_width, selection_width, config["LOCAL_TILE_SIZE"]
-        )
-        if list_count * selection_width > scratch_slots:
-            logger.info_once(
-                "Tuned beam_topk config for W=%d K=%d S=%d needs %d scratch slots, "
-                "%d allocated; using the default config.",
-                beam_width,
-                candidate_width,
-                selection_width,
-                list_count * selection_width,
-                scratch_slots,
-            )
-            return BEAM_TOPK.default(shape)
-    return config
+    if dict(config) == dict(default.config):
+        return default, default
+    return _beam_topk_launch(config, *widths), default
+
+
+def _select_beam_topk_launch(
+    device: torch.device,
+    kernel_batch: int,
+    beam_width: int,
+    candidate_width: int,
+    selection_width: int,
+    scratch_slots: int | None = None,
+) -> _BeamTopKLaunch:
+    """Return the launch, keeping the default when a tuned one needs more
+    than ``scratch_slots``.
+
+    Scratch is sized for the shape it was allocated for, and some launches use
+    a narrower one (Prefill selects from one compact parent, and the final
+    ranking can return fewer sequences than the Beam width). Such a shape's
+    tuned tile can need more lists than the scratch holds; its default fits.
+    """
+
+    tuned, default = _beam_topk_launches(
+        device, kernel_batch, beam_width, candidate_width, selection_width
+    )
+    if scratch_slots is None or tuned.required_slots <= scratch_slots or tuned is default:
+        return tuned
+    logger.info_once(
+        "Tuned beam_topk config for W=%d K=%d S=%d needs %d scratch slots, "
+        "%d allocated; using the default config.",
+        beam_width,
+        candidate_width,
+        selection_width,
+        tuned.required_slots,
+        scratch_slots,
+    )
+    return default
+
+
+def _beam_topk_config(
+    device: torch.device,
+    kernel_batch: int,
+    beam_width: int,
+    candidate_width: int,
+    selection_width: int,
+    scratch_slots: int | None = None,
+) -> KernelConfig:
+    """Return the launch config that :func:`_hierarchical_topk_out` would use."""
+
+    return _select_beam_topk_launch(
+        device, kernel_batch, beam_width, candidate_width, selection_width, scratch_slots
+    ).config
 
 
 def beam_selection_scratch_slots(
@@ -785,7 +856,7 @@ def _hierarchical_topk_out(
     mask_invalid_indices: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     scratch_slots = scratch.local_scores.shape[1] if scratch.local_scores.ndim == 2 else 0
-    config = _beam_topk_config(
+    launch = _select_beam_topk_launch(
         cumulative_logprobs.device,
         batch_size,
         beam_width,
@@ -793,18 +864,15 @@ def _hierarchical_topk_out(
         selection_width,
         scratch_slots,
     )
-    list_count, local_block = _beam_selection_tiling(
-        beam_width, candidate_width, selection_width, config["LOCAL_TILE_SIZE"]
-    )
-    required_slots = list_count * selection_width
+    config = launch.config
+    list_count = launch.list_count
     scratch_stride = _validate_scratch(
         scratch,
         device=cumulative_logprobs.device,
         batch_size=batch_size,
-        required_slots=required_slots,
+        required_slots=launch.required_slots,
     )
     validity = candidate_valid_mask if candidate_valid_mask is not None else top_logprobs
-    select_block = triton.next_power_of_2(selection_width)
     _local_beam_topk_kernel[(batch_size, list_count)](
         cumulative_logprobs,
         top_logprobs,
@@ -816,12 +884,9 @@ def _hierarchical_topk_out(
         selection_width,
         scratch_stride,
         HAS_VALID_MASK=candidate_valid_mask is not None,
-        BLOCK=local_block,
+        BLOCK=launch.local_block,
         MASK_INVALID_INDICES=mask_invalid_indices,
-        # When a list is wider than the selection, keep only the winners
-        # (bitonic Top-K) instead of sorting every lane.  0 keeps the plain
-        # sort for the square W == K case.
-        SELECT_BLOCK=select_block if select_block < local_block else 0,
+        SELECT_BLOCK=launch.select_block,
         num_warps=config["local_num_warps"],
     )
     input_scores = scratch.local_scores
@@ -829,7 +894,7 @@ def _hierarchical_topk_out(
     output_scores = scratch.merge_scores
     output_indices = scratch.merge_flat_indices
     fan_in = config["fan_in"]
-    merge_block = triton.next_power_of_2(fan_in * selection_width)
+    merge_block = launch.merge_block
     while list_count > 1:
         next_count = (list_count + fan_in - 1) // fan_in
         _merge_beam_topk_kernel[(batch_size, next_count)](
