@@ -16,7 +16,11 @@ import pytest
 import torch
 
 from vllm_gr.ops.cuda import beam_selection as bs
-from vllm_gr.ops.cuda.kernel_tuning import TUNED_CONFIG_DIR, cuda_device_name
+from vllm_gr.ops.cuda.kernel_tuning import (
+    TUNED_CONFIG_DIR,
+    cuda_device_name,
+    tuned_configs_enabled,
+)
 from vllm_gr.ops.tuning import TUNED_CONFIG_DIR_ENV, config_filename
 from vllm_gr.ops.tuning.kernel_config import _clear_cache
 
@@ -24,6 +28,11 @@ pytestmark = [
     pytest.mark.gpu_test,
     pytest.mark.l2,
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable"),
+    # ROCm also reports CUDA, but the runtime keeps the defaults there.
+    pytest.mark.skipif(
+        not tuned_configs_enabled(torch.device("cuda")),
+        reason="tuned tables are not applied on this device",
+    ),
 ]
 
 TABLES = sorted((TUNED_CONFIG_DIR / bs.BEAM_TOPK.name).glob("*.json"))
