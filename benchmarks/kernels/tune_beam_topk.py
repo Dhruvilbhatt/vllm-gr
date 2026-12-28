@@ -24,7 +24,7 @@ CUDA graph replay.
 Usage::
 
     python benchmarks/kernels/tune_beam_topk.py --out results
-    VLLM_GR_TUNED_CONFIG_DIR=results/tuned_configs vllm serve ...
+    GR_TUNED_CONFIG_DIR=results/tuned_configs vllm serve ...
 
     # CPU check of the harness against the reference (Triton interpreter):
     TRITON_INTERPRET=1 python benchmarks/kernels/tune_beam_topk.py --self-test
@@ -44,6 +44,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, fields
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +67,8 @@ DEFAULT_BATCHES = (1, 2, 4, 8)
 WARPS = (2, 4, 8, 16)
 FAN_INS = (2, 4, 8, 16)
 _INVALID_KEY = 2**31 - 1
+# Triton reads this before Python starts; interpreter runs never time or name a GPU.
+_INTERPRETED = os.environ.get("TRITON_INTERPRET") == "1"
 
 Inputs = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 Result = tuple[torch.Tensor, torch.Tensor]
@@ -117,9 +120,10 @@ def search_space(
     """Valid, launch-distinct configs for one shape; the default comes first."""
 
     default = default_config(w, k, s)
-    tiles = [
-        t for t in (2**i for i in range(4, 14)) if _pow2(s) <= t <= min(_pow2(w * k), max_block)
-    ]
+    # A list is at least S wide, so with fewer candidates than S (a bootstrap
+    # such as 1x128x256) the only tile is pow2(S): one list whose warps still vary.
+    widest = max(_pow2(s), min(_pow2(w * k), max_block))
+    tiles = [t for t in (2**i for i in range(4, 14)) if _pow2(s) <= t <= widest]
     seen = {_launch(default, w, k, s)}
     space = [default]
     for tile in tiles:
@@ -146,11 +150,11 @@ class TopK:
         self, kernel_batch: int, w: int, k: int, s: int, config: Config, device: torch.device
     ) -> None:
         self.shape = (kernel_batch, w, k, s)
-        self.config = asdict(config)
-        lists, _ = bs._beam_selection_tiling(w, k, s, config.LOCAL_TILE_SIZE)
+        # Resolved once, as the runtime caches it, so timing sees the production path.
+        self.launch = bs._beam_topk_launch(asdict(config), w, k, s)
         self.scratch = bs.BeamSelectionScratch(
             *(
-                torch.empty((kernel_batch, lists * s), dtype=dtype, device=device)
+                torch.empty((kernel_batch, self.launch.required_slots), dtype=dtype, device=device)
                 for dtype in (torch.float32, torch.int32, torch.float32, torch.int32)
             )
         )
@@ -159,9 +163,13 @@ class TopK:
             for tensor in (getattr(self.scratch, field.name) for field in fields(self.scratch))
         )
 
-    def run(self, cumulative: torch.Tensor, logprobs: torch.Tensor, mask: torch.Tensor) -> Result:
+    def run(
+        self, cumulative: torch.Tensor, logprobs: torch.Tensor, mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, int]:
+        """The timed launch: like the runtime, it returns the scratch buffers unsliced."""
+
         kernel_batch, w, k, s = self.shape
-        scores, indices, _ = bs._hierarchical_topk_out(
+        return bs._hierarchical_topk_out(
             cumulative,
             logprobs,
             mask,
@@ -171,8 +179,16 @@ class TopK:
             s,
             self.scratch,
             mask_invalid_indices=True,
-            config=self.config,
+            launch=self.launch,
         )
+
+    def select(
+        self, cumulative: torch.Tensor, logprobs: torch.Tensor, mask: torch.Tensor
+    ) -> Result:
+        """Run once and return the S winners, for correctness checks."""
+
+        scores, indices, _ = self.run(cumulative, logprobs, mask)
+        s = self.shape[3]
         return scores[:, :s], indices[:, :s]
 
 
@@ -250,7 +266,7 @@ def _capture(fn: Callable[[], object], reps: int) -> Callable[[], None]:
 def time_us(fn: Callable[[], object], args: argparse.Namespace) -> list[float]:
     """Per-call times in microseconds, one per trial."""
 
-    if not torch.cuda.is_available():  # interpreter pipeline check: not a measurement
+    if _INTERPRETED or not torch.cuda.is_available():  # pipeline check, not a measurement
         began = time.perf_counter()
         fn()
         return [(time.perf_counter() - began) * 1e6] * args.trials
@@ -295,7 +311,7 @@ def tune_kernel_batch(
 
     inputs = make_inputs(kernel_batch, w, k, args.seed + kernel_batch, device)
     default = TopK(kernel_batch, w, k, s, space[0], device)
-    scores, indices = default.run(*inputs)
+    scores, indices = default.select(*inputs)
     want = (scores.clone(), indices.clone())
     if not same(want, torch_reference(inputs, kernel_batch, w, k, s)):
         sys.exit(f"default != torch reference at W={w} K={k} S={s} kernel_batch={kernel_batch}")
@@ -304,7 +320,7 @@ def tune_kernel_batch(
         row = [w, k, s, kernel_batch, *asdict(config).values()]
         try:
             op = default if config == space[0] else TopK(kernel_batch, w, k, s, config, device)
-            exact = same(op.run(*inputs), want)
+            exact = same(op.select(*inputs), want)
         except Exception as exc:  # compile or launch failure, e.g. out of resources
             writer.writerow([*row, f"error: {type(exc).__name__}", "", "", "", ""])
             continue
@@ -317,18 +333,28 @@ def tune_kernel_batch(
             default_us = median
         if median < best_us:
             best, best_us = config, median
-    if best != space[0] and torch.cuda.is_available():
-        # Interleave the two to cancel clock drift before accepting the winner.
+    if best != space[0] and not _INTERPRETED:
         chosen = TopK(kernel_batch, w, k, s, best, device)
-        a: list[float] = []
-        b: list[float] = []
-        for _ in range(args.confirm_rounds):
-            a += time_us(lambda: default.run(*inputs), args)
-            b += time_us(lambda: chosen.run(*inputs), args)
-        default_us, best_us = statistics.median(a), statistics.median(b)
-        if best_us > default_us * (1 - args.margin):
+        rounds: list[tuple[float, float]] = []
+        for index in range(args.confirm_rounds):
+            # Alternate which side runs first so drift within a round favors neither.
+            order = (default, chosen) if index % 2 == 0 else (chosen, default)
+            times = {op: statistics.median(time_us(partial(op.run, *inputs), args)) for op in order}
+            rounds.append((times[default], times[chosen]))
+        default_us = statistics.median(pair[0] for pair in rounds)
+        best_us = statistics.median(pair[1] for pair in rounds)
+        if not confirms_speedup(rounds, args.margin):
             best, best_us = space[0], default_us
     return best, default_us, best_us
+
+
+def confirms_speedup(rounds: Sequence[tuple[float, float]], margin: float) -> bool:
+    """Whether the median per-round candidate/default time ratio clears ``margin``.
+
+    Pairing each round keeps a clock change between rounds from reading as a win.
+    """
+
+    return statistics.median(chosen / default for default, chosen in rounds) <= 1 - margin
 
 
 def step_time(
@@ -369,14 +395,21 @@ def self_test() -> None:
         inputs = make_inputs(b, w, k, w + k + b, device)
         want = torch_reference(inputs, b, w, k, s)
         space = search_space(w, k, s, max_block=1024, warps=(4,))
-        assert same(TopK(b, w, k, s, space[0], device).run(*inputs), want), (w, k, s, b)
+        assert same(TopK(b, w, k, s, space[0], device).select(*inputs), want), (w, k, s, b)
         per_request = [
-            TopK(1, w, k, s, space[0], device).run(*part) for part in request_slices(inputs, b, w)
+            TopK(1, w, k, s, space[0], device).select(*part)
+            for part in request_slices(inputs, b, w)
         ]
         merged = (torch.cat([r[0] for r in per_request]), torch.cat([r[1] for r in per_request]))
         assert same(merged, want), ("per-request", w, k, s, b)
         for config in space[1:12]:
-            assert same(TopK(b, w, k, s, config, device).run(*inputs), want), (config, w, k, s, b)
+            assert same(TopK(b, w, k, s, config, device).select(*inputs), want), (
+                config,
+                w,
+                k,
+                s,
+                b,
+            )
             count += 1
     print(f"self-test passed: {count} candidate configs bit-identical to the reference")
 
@@ -517,23 +550,32 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# Device name of tables written by an interpreter run; it never matches a GPU.
+INTERPRETER_DEVICE_NAME = "TRITON_INTERPRETER"
+
+
+def target_device() -> tuple[torch.device, str]:
+    """The device to tune and the device name its tables are keyed by."""
+
+    if _INTERPRETED:
+        # Interpreter timings are simulated on the CPU; never key them by a real GPU.
+        return torch.device("cpu"), INTERPRETER_DEVICE_NAME
+    if not torch.cuda.is_available():
+        sys.exit("No CUDA device. Use TRITON_INTERPRET=1 ... --self-test for a CPU check.")
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    if not tuned_configs_enabled(device):
+        sys.exit("Tuned Beam Top-K tables apply to NVIDIA CUDA devices only.")
+    return device, cuda_device_name(device)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
-    interpreted = os.environ.get("TRITON_INTERPRET") == "1"
     if args.self_test:
-        if not interpreted:
+        if not _INTERPRETED:
             sys.exit("--self-test needs TRITON_INTERPRET=1 set before Python starts")
         self_test()
         return
-    if not torch.cuda.is_available() and not interpreted:
-        sys.exit("No CUDA device. Use TRITON_INTERPRET=1 ... --self-test for a CPU check.")
-    if torch.cuda.is_available():
-        device = torch.device("cuda", torch.accelerator.current_device_index())
-        if not tuned_configs_enabled(device):
-            sys.exit("Tuned Beam Top-K tables apply to NVIDIA CUDA devices only.")
-        device_name = cuda_device_name(device)
-    else:
-        device, device_name = torch.device("cpu"), "CPU"
+    device, device_name = target_device()
 
     modes = ("per-request", "batched") if args.mode == "both" else (args.mode,)
     kernel_batches = sorted(
@@ -617,7 +659,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     write_summary(out / "summary.md", rows, modes, info, args)
     print(f"Wrote {out}/summary.md, candidates.csv, env.json", end="")
     if not args.baseline_only:
-        print(f" and {tables}/*.json; try them with VLLM_GR_TUNED_CONFIG_DIR={tables.parent}")
+        print(f" and {tables}/*.json; try them with GR_TUNED_CONFIG_DIR={tables.parent}")
     else:
         print()
 

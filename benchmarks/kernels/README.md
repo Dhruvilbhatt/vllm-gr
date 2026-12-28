@@ -33,7 +33,7 @@ The output directory contains:
 - `env.json`, the runtime, device and revision.
 
 To try the tables before adding them to `vllm_gr/ops/cuda/tuned_configs/`,
-point `VLLM_GR_TUNED_CONFIG_DIR` at `results/tuned_configs`. Tables apply only
+point `GR_TUNED_CONFIG_DIR` at `results/tuned_configs`. Tables apply only
 to the device name in their filename. Re-tune after Triton or kernel changes;
 the tables record the Triton version.
 

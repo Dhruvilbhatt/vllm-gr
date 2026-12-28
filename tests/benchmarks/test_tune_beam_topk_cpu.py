@@ -30,7 +30,9 @@ def _fresh_cache(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     _clear_cache()
 
 
-@pytest.mark.parametrize("shape", [(8, 8, 8), (32, 32, 32), (256, 64, 256), (512, 512, 512)])  # type: ignore[misc]
+@pytest.mark.parametrize(
+    "shape", [(8, 8, 8), (32, 32, 32), (256, 64, 256), (512, 512, 512), (1, 128, 256)]
+)  # type: ignore[misc]
 def test_search_space_is_valid_distinct_and_starts_with_default(
     shape: tuple[int, int, int],
 ) -> None:
@@ -40,6 +42,34 @@ def test_search_space_is_valid_distinct_and_starts_with_default(
     assert len(set(launches)) == len(space)
     for config in space:
         bs.BEAM_TOPK.validate(asdict(config), tuner._shape(*shape))
+
+
+def test_single_list_with_fewer_candidates_than_winners_sweeps_local_warps() -> None:
+    # 1x128x256: one list padded to 256 lanes; only its warp count can vary.
+    space = tuner.search_space(1, 128, 256, max_block=4096)
+    assert {config.LOCAL_TILE_SIZE for config in space} == {256}
+    assert sorted(config.local_num_warps for config in space) == sorted(tuner.WARPS)
+
+
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("rounds", "accepted"),
+    [
+        # A clock change mid-run: pooled medians are 100 vs 96, but four of five rounds tie.
+        ([(100, 100), (100, 100), (100, 96), (96, 96), (96, 96)], False),
+        ([(100, 95), (96, 92), (100, 96), (98, 94), (97, 93)], True),
+        ([(100, 98), (100, 98), (100, 98)], False),
+    ],
+)
+def test_confirmation_uses_the_median_per_round_ratio(
+    rounds: list[tuple[float, float]], accepted: bool
+) -> None:
+    assert tuner.confirms_speedup(rounds, margin=0.03) is accepted
+
+
+def test_interpreter_runs_never_use_the_gpu_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tuner, "_INTERPRETED", True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert tuner.target_device() == (torch.device("cpu"), tuner.INTERPRETER_DEVICE_NAME)
 
 
 def test_tuned_tables_load_through_the_runtime_lookup(
